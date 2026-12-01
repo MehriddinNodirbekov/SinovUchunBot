@@ -1,2 +1,7 @@
 aiogram
 requests
+pymupdf
+aiogram
+aiogram
+pymupdf
+requests
