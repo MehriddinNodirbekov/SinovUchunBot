@@ -13,6 +13,7 @@ Ishga tushirish:  python bot.py
 """
 import asyncio
 import base64
+import html
 import io
 import json
 import logging
@@ -22,7 +23,7 @@ import time
 from datetime import date
 
 import pymupdf as fitz  # PyMuPDF
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -72,6 +73,7 @@ PREMIUM_PAGES_PER_DAY = int(os.getenv("PREMIUM_PAGES_PER_DAY", "30"))
 SUB_DAYS = 30
 SUB_STARS = int(os.getenv("SUB_STARS", "250"))
 UZS_PRICES = {"p20": 9000, "p60": 24000, "p150": 55000, "sub30": int(os.getenv("SUB_UZS", "29000"))}
+_keepalive_task = None
 _bot = None  # joriy Bot obyekti (Mini App xabar yuborishi uchun)
 
 # Telegram Stars paketlari: id -> (sahifalar soni, stars narxi)
@@ -93,7 +95,10 @@ if GEMINI_API_KEY:
     gclient = genai.Client(api_key=GEMINI_API_KEY)
 router = Router()
 active_users: set[int] = set()
-job_slots = asyncio.Semaphore(int(os.getenv("MAX_PARALLEL_JOBS", "3")))
+MAX_JOBS = int(os.getenv("MAX_PARALLEL_JOBS", "3"))
+job_slots = asyncio.Semaphore(MAX_JOBS)
+RUNNING = 0  # hozir tarjima qilinayotgan fayllar
+QUEUED = 0   # navbatda kutayotganlar
 
 # ----------------------------- BAZA -----------------------------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -118,6 +123,8 @@ db.commit()
 for _sql in (
     "ALTER TABLE users ADD COLUMN sub_until INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE payments ADD COLUMN currency TEXT NOT NULL DEFAULT 'XTR'",
 ):
     try:
@@ -400,6 +407,7 @@ def images_to_pdf(pages: list[Image.Image]) -> bytes:
 
 # ----------------------------- ASOSIY ISH -----------------------------
 async def process(message: Message, images: list[Image.Image], total_in_file: int, as_pdf: bool):
+    global QUEUED, RUNNING
     uid = message.from_user.id
     status = await message.answer(f"⏳ <b>Tarjima boshlandi</b>\n{bar(0, len(images))}  0/{len(images)}", parse_mode="HTML")
     glossary: dict = {}
@@ -429,10 +437,21 @@ async def process(message: Message, images: list[Image.Image], total_in_file: in
                 pass
         return names
 
+    QUEUED += 1
+    if job_slots.locked():
+        try:
+            await status.edit_text("⏳ <b>Navbatdasiz.</b> Hozir band, tez orada boshlanadi…", parse_mode="HTML")
+        except Exception:  # noqa: BLE001
+            pass
     async with job_slots:
-        glossary.update(await work(0, glossary))  # birinchi sahifa: ismlar lug'ati uchun
-        if len(images) > 1:
-            await asyncio.gather(*(work(i, dict(glossary)) for i in range(1, len(images))))
+        QUEUED -= 1
+        RUNNING += 1
+        try:
+            glossary.update(await work(0, glossary))  # birinchi sahifa: ismlar lug'ati uchun
+            if len(images) > 1:
+                await asyncio.gather(*(work(i, dict(glossary)) for i in range(1, len(images))))
+        finally:
+            RUNNING -= 1
 
     if translated:
         consume(uid, translated)
@@ -652,6 +671,165 @@ async def paid(m: Message):
     await m.answer(text)
 
 
+class Track(BaseMiddleware):
+    """Oxirgi faollikni yozadi va ban qilinganlarni o'tkazmaydi."""
+
+    async def __call__(self, handler, event, data):
+        u = data.get("event_from_user")
+        if u:
+            get_balance(u.id)
+            banned = db.execute("SELECT banned FROM users WHERE id=?", (u.id,)).fetchone()[0]
+            if banned and u.id not in ADMIN_IDS:
+                return None
+            db.execute("UPDATE users SET last_seen=? WHERE id=?", (int(time.time()), u.id))
+            db.commit()
+        return await handler(event, data)
+
+
+router.message.outer_middleware(Track())
+router.callback_query.outer_middleware(Track())
+_bg_tasks: set = set()
+
+
+def _q(sql: str, *args) -> int:
+    return db.execute(sql, args).fetchone()[0] or 0
+
+
+def live_text() -> str:
+    now = int(time.time())
+    return (
+        f"🟢 Hozir onlayn (5 daq): <b>{_q('SELECT COUNT(*) FROM users WHERE last_seen>?', now - 300)}</b>\n"
+        f"⚙️ Tarjima ketmoqda: <b>{RUNNING}/{MAX_JOBS}</b>\n"
+        f"⏳ Navbatda: <b>{QUEUED}</b>"
+    )
+
+
+def stats_text() -> str:
+    now = int(time.time())
+    users = _q("SELECT COUNT(*) FROM users")
+    active24 = _q("SELECT COUNT(*) FROM users WHERE last_seen>?", now - 86400)
+    pages = _q("SELECT SUM(total_pages) FROM users")
+    subs = _q("SELECT COUNT(*) FROM users WHERE sub_until>?", now)
+    stars = _q("SELECT SUM(stars) FROM payments WHERE currency=?", "XTR")
+    uzs = _q("SELECT SUM(stars) FROM payments WHERE currency=?", "UZS")
+    banned = _q("SELECT COUNT(*) FROM users WHERE banned=1")
+    return (
+        "📊 <b>Statistika</b>\n\n"
+        f"👥 Foydalanuvchilar: <b>{users}</b>\n"
+        f"🕐 24 soatda faol: <b>{active24}</b>\n"
+        f"📄 Tarjima qilingan sahifalar: <b>{pages}</b>\n"
+        f"💎 Faol obunalar: <b>{subs}</b>\n"
+        f"⭐ Stars daromad: <b>{stars}</b>\n"
+        f"💳 Soʻm daromad: <b>{uzs}</b>\n"
+        f"🚫 Ban qilinganlar: <b>{banned}</b>\n\n"
+        + live_text()
+    )
+
+
+def top_text() -> str:
+    rows = db.execute("SELECT id,name,total_pages,credits FROM users ORDER BY total_pages DESC LIMIT 10").fetchall()
+    lines = [f"{i}. {html.escape(n or '—')} · <code>{uid}</code> · {p} sah. · {c} kr" for i, (uid, n, p, c) in enumerate(rows, 1)]
+    return "👥 <b>Top foydalanuvchilar</b>\n\n" + ("\n".join(lines) or "Hali yoʻq")
+
+
+def pay_text() -> str:
+    rows = db.execute("SELECT user_id,stars,currency,pages,ts FROM payments ORDER BY ts DESC LIMIT 10").fetchall()
+    lines = [
+        f"{time.strftime('%d.%m %H:%M', time.localtime(ts))} · <code>{uid}</code> · {amt} {'⭐' if cur == 'XTR' else 'soʻm'}"
+        for uid, amt, cur, pg, ts in rows
+    ]
+    return "💰 <b>Soʻnggi toʻlovlar</b>\n\n" + ("\n".join(lines) or "Hali yoʻq")
+
+
+def admin_kb() -> InlineKeyboardMarkup:
+    b = lambda t, d: InlineKeyboardButton(text=t, callback_data=f"adm:{d}")  # noqa: E731
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b("📊 Statistika", "stats"), b("🟢 Hozir faol", "live")],
+            [b("👥 Top foydalanuvchilar", "top"), b("💰 Toʻlovlar", "pay")],
+            [b("📣 Xabar yuborish", "bc"), b("🚫 Ban / Unban", "ban")],
+            [b("➕ Kredit berish", "grant")],
+        ]
+    )
+
+
+HELP_ADMIN = {
+    "bc": "📣 Hammaga xabar:\n<code>/broadcast Xabar matni</code>",
+    "ban": "🚫 Ban qilish: <code>/ban 123456789</code>\n✅ Qaytarish: <code>/unban 123456789</code>",
+    "grant": "➕ Kredit berish:\n<code>/grant 123456789 10</code>",
+}
+
+
+@router.message(Command("admin"))
+async def cmd_admin(m: Message):
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    await m.answer("🛠 <b>Admin panel</b>\n\n" + live_text(), parse_mode="HTML", reply_markup=admin_kb())
+
+
+@router.callback_query(F.data.startswith("adm:"))
+async def cb_admin(c: CallbackQuery):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("Ruxsat yoʻq", show_alert=True)
+    act = c.data.split(":")[1]
+    texts = {"stats": stats_text, "live": live_text, "top": top_text, "pay": pay_text}
+    text = texts[act]() if act in texts else HELP_ADMIN.get(act, "")
+    try:
+        await c.message.edit_text(text, parse_mode="HTML", reply_markup=admin_kb())
+    except Exception:  # noqa: BLE001  (matn o'zgarmagan bo'lsa)
+        pass
+    await c.answer()
+
+
+@router.message(Command("broadcast"))
+async def cmd_broadcast(m: Message):
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        return await m.answer("Format: /broadcast Xabar matni")
+    ids = [r[0] for r in db.execute("SELECT id FROM users WHERE banned=0")]
+    await m.answer(f"📣 {len(ids)} ta foydalanuvchiga yuborilmoqda…")
+
+    async def run():
+        sent = 0
+        for uid in ids:
+            try:
+                await m.bot.send_message(uid, parts[1])
+                sent += 1
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.05)
+        await m.answer(f"✅ Yuborildi: {sent}/{len(ids)}")
+
+    t = asyncio.create_task(run())
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+
+
+async def _set_ban(m: Message, value: int):
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.answer("Format: /ban 123456789")
+    uid = int(parts[1])
+    db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
+    db.execute("UPDATE users SET banned=? WHERE id=?", (value, uid))
+    db.commit()
+    await m.answer("🚫 Ban qilindi" if value else "✅ Ban olib tashlandi")
+
+
+@router.message(Command("ban"))
+async def cmd_ban(m: Message):
+    await _set_ban(m, 1)
+
+
+@router.message(Command("unban"))
+async def cmd_unban(m: Message):
+    await _set_ban(m, 0)
+
+
 @router.message(Command("grant"))
 async def cmd_grant(m: Message):
     """Admin: /grant <user_id> <sahifalar>"""
@@ -720,6 +898,24 @@ async def fallback(m: Message):
     await m.answer("PDF yoki rasm yuboring 📄🖼  (/start — yordam)")
 
 
+async def keep_alive():
+    """Render bepul rejasi 15 daqiqa so'rovsiz qolsa uxlatadi. O'z manziliga vaqti-vaqti bilan so'rov yuboramiz."""
+    url = (os.getenv("RENDER_EXTERNAL_URL") or WEBAPP_URL).rstrip("/")
+    if not url:
+        return
+    import aiohttp
+
+    every = int(os.getenv("KEEPALIVE_SECONDS", "600"))
+    while True:
+        await asyncio.sleep(every)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as sess:
+                async with sess.get(url + "/health") as r:
+                    log.info("keep-alive: %s", r.status)
+        except Exception as e:  # noqa: BLE001
+            log.warning("keep-alive xato: %s", e)
+
+
 async def setup_profile(bot: Bot):
     try:
         await bot.set_my_commands(
@@ -775,6 +971,8 @@ async def main():
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", PORT).start()
         log.info("Mini App serveri: http://localhost:%s/app", PORT)
+        global _keepalive_task
+        _keepalive_task = asyncio.create_task(keep_alive())
     first = True
     while True:
         bot = Bot(BOT_TOKEN, session=AiohttpSession(timeout=180))
