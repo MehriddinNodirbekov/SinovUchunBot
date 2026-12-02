@@ -1,4 +1,6 @@
-aiogram
-requests
-pymupdf
-anthropic
+aiogram>=3.13
+anthropic>=0.40
+google-genai>=1.0
+pillow>=10.0
+pymupdf>=1.24
+python-dotenv>=1.0

@@ -297,6 +297,7 @@ def _font(size: int) -> ImageFont.FreeTypeFont:
     candidates = [
         FONT_PATH,
         "fonts/ComicNeue-Bold.ttf",
+        "fonts/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "DejaVuSans-Bold.ttf",
         "arialbd.ttf",
@@ -307,7 +308,10 @@ def _font(size: int) -> ImageFont.FreeTypeFont:
                 return ImageFont.truetype(p, size)
             except OSError:
                 continue
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _wrap(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:

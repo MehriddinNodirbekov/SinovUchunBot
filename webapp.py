@@ -45,6 +45,11 @@ def create_app(ctx: dict) -> web.Application:
             raise web.HTTPForbidden()
         return user
 
+    @routes.get("/")
+    @routes.get("/health")
+    async def health(_):
+        return web.Response(text="ok")
+
     @routes.get("/app")
     async def page(_):
         return web.FileResponse(HTML_PATH)
